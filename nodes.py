@@ -23,7 +23,7 @@ class Work:
 def prepare(model_path, picture, sheet=1024, mask=None, paint_from_picture=True, back=False):
     """dense GLB + its source picture (PIL) -> sealed model, picture camera, and (back=True) a picture of the painted model from behind"""
     from . import core
-    w = Work(); w.picture = picture; w.d = d = core.Dense(model_path); core.closed(d, points=3_000_000 if sheet > 512 else 1_200_000); w.tick(f"sealed {len(d.f)} faces"); w.paint = None
+    w = Work(); w.picture = picture; w.d = d = core.Dense(model_path); core.closed(d, points=3_000_000 if sheet > 512 else 1_200_000); w.tick(f"sealed {len(d.f)} faces (tunnels {d.tries})"); w.paint = None
     if paint_from_picture:
         w.paint = core.painter(d, core.cutout(picture, mask), least=.95); cam = w.paint.cam
         w.note = f"picture match {cam.score:.2f} from {np.degrees(cam.x[0]) % 360:.0f} deg, nudge {getattr(cam, 'settle', None)}" + ("" if cam.score >= .95 else " (too low: picture not used, own colours only)"); w.tick("camera")

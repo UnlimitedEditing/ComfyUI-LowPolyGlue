@@ -37,10 +37,16 @@ def closed(d, res=200, points=1_200_000):
     far = ndimage.distance_transform_edt(~occ); ext = outside(occ, far, stop)
     while stop < 10 and (~ext).sum() < .82 * 8 * vol[-1][1] * .8: stop += 1; ext = outside(occ, far, stop)  # half size can be tighter than full size
     d.stopper = stop
-    solid = ndimage.binary_opening(~ext, iterations=1) | (occ & ~ext)
-    solid = ndimage.distance_transform_edt(ndimage.distance_transform_edt(~solid) <= 2.5) > 2.5  # tiny tunnels and cracks closed
-    solid = ndimage.binary_fill_holes(solid)
-    v, fc, _, _ = marching_cubes(ndimage.gaussian_filter(solid.astype('f4'), .7), .5); m = trimesh.Trimesh(v * h + lo, fc, process=True)
+    best = None
+    for more, close in ((0, 2.5), (2, 2.5), (0, 4), (2, 4), (4, 5), (6, 7)):  # a leaky model gives a skin full of tiny tunnels, and reducing cannot remove tunnels: close harder until few are left
+        ext2 = outside(occ, far, stop + more) if more else ext; solid = ndimage.binary_opening(~ext2, iterations=1) | (occ & ~ext2)
+        solid = ndimage.distance_transform_edt(ndimage.distance_transform_edt(~solid) <= close) > close  # tiny tunnels and cracks closed
+        solid = ndimage.binary_fill_holes(solid); v, fc, _, _ = marching_cubes(ndimage.gaussian_filter(solid.astype('f4'), .7), .5); m = trimesh.Trimesh(v * h + lo, fc, process=True)
+        lab = trimesh.graph.connected_component_labels(m.face_adjacency, node_count=len(m.faces)); tunnels = len(np.unique(lab)) - m.euler_number // 2
+        d.tries = getattr(d, 'tries', []) + [tunnels]
+        if best is None or tunnels < best[0]: best = (tunnels, m, ext2, more, close)
+        if tunnels <= 16: break
+    d.tunnels, m, ext, more, d.close = best; d.stopper = stop + more
     if m.volume < 0: m.invert()
     parts = m.split(only_watertight=False); big = max(abs(q.volume) for q in parts); m = trimesh.util.concatenate([q for q in parts if q.volume > .003 * big])
     t = cKDTree(s); dist, near = t.query(m.vertices, workers=-1); pull = dist < 1.6*h; move = np.zeros_like(m.vertices); move[pull] = s[near[pull]] - m.vertices[pull]
