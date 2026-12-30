@@ -1,0 +1,9 @@
+numpy
+scipy
+pillow
+trimesh
+embreex
+xatlas
+pymeshlab
+fast-simplification
+scikit-image
