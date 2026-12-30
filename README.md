@@ -1,6 +1,6 @@
 # ComfyUI-LowPolyGlue
 
-One ComfyUI node that turns a dense, textured 3D model (for example from TRELLIS.2) into a game-ready low-poly GLB:
+ComfyUI nodes that turn a dense, textured 3D model (for example from TRELLIS.2) into a game-ready low-poly GLB:
 closed, a chosen number of triangles (900 by default) and one painted texture sheet. CPU only, nothing to compile, no weights.
 
 Made for **static models** (props, scenery, statues). The result is triangles placed where the shape bends, not quad loops,
@@ -9,6 +9,12 @@ so it is not meant for characters that bend.
 | Node | Inputs | Outputs |
 |---|---|---|
 | `LowPolyFromDense` | path of a GLB with a base colour texture; the picture it was made from; optional object mask; `faces`; `sheet` (256, 512, 1024, 2048); `paint_from_picture` | GLB path, preview sheet (picture, front, back, wireframe), report text |
+
+| `LowPolyPrepare` | the first half of the node above | work, `back_render` (the painted model from behind), `object_on_white` (the cut out picture) |
+| `LowPolyFinish` | work; `faces`; `sheet`; optional `back_picture` | GLB path, preview sheet, report text |
+
+Use the last two for a better back: let an image-edit model repaint `back_render` in the style of `object_on_white`, keeping outline and
+view, and give the result to `LowPolyFinish`. It is projected onto what the first picture does not show, and ignored if the outline changed.
 
 How it works:
 

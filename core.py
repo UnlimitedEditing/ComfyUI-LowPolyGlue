@@ -201,12 +201,9 @@ def settle(d, cam, cut, n=512, most=.03, wide=14):
     gy, gx = np.mgrid[:n, :n]; w = ndimage.map_coordinates(v, [gy + f[0], gx + f[1]], order=1, mode='nearest'); before, after = np.abs(u - v)[both].mean(), np.abs(u - w)[both].mean(); cam.settle = f'{np.linalg.norm(f, axis=0)[both].mean() / n * 100:.1f}% (mismatch {before:.3f} to {after:.3f})'
     return f / n if after < .97 * before else f * 0
 
-def painter(d, cut, blend=True, tone=True, yaw0=None, least=0., nudge=True):
-    """paint(H, HN, col): repaint baked colours from the picture. tone = colours the camera cannot see are moved the way
-    the seen ones moved (a smooth map learnt from the pairs seen by both); blend = seen texels take the picture itself."""
-    cam = fit_camera(d, cut, yaw0=yaw0); a, m = cut; n = len(a); z = n / 1024; inner = ndimage.distance_transform_edt(m) / z; ray = d.skin.ray
-    if cam.score < least: paint = lambda H, HN, col: col; paint.cam, paint.seen = cam, 0.; return paint  # the picture does not sit on the model: leave its own paint
-    shift = settle(d, cam, cut) if nudge else None
+def projector(d, cam, cut, nudge=True):
+    """see(H, HN) -> how well camera cam sees each point (0..1) and the colour of its picture there"""
+    a, m = cut; n = len(a); z = n / 1024; inner = ndimage.distance_transform_edt(m) / z; ray = d.skin.ray; shift = settle(d, cam, cut) if nudge else None
     m2 = ndimage.distance_transform_edt(inner < 4, return_distances=False, return_indices=True); clean = a[tuple(m2)]  # no background fringe
     g = (np.arange(256) + .5) / 256; cam(d.p[:1]); _, dirs = rays(cam.x, cam.ce, 256)  # distance picture of the closed skin, near things grown
     loc, ri, _ = ray.intersects_location(np.tile(cam.eye, (len(dirs), 1)), dirs, multiple_hits=False); far = np.full(256 * 256, 99.); far[ri] = np.linalg.norm(loc - cam.eye, axis=1); grown = ndimage.minimum_filter(far.reshape(256, 256), 9)
@@ -218,6 +215,14 @@ def painter(d, cut, blend=True, tone=True, yaw0=None, least=0., nudge=True):
         gi = np.floor(np.nan_to_num(uv) * 256).astype(int).clip(0, 255); step = L - grown[gi[:, 1], gi[:, 0]] - .06 * np.sqrt(1 - face.clip(0, 1)**2) / face.clip(.2, 1); hit |= step > .035 * np.ptp(d.p, axis=0).max()
         w = np.clip((face - .25) / .3, 0, 1) * np.clip((dep - 2) / 5, 0, 1) * ~hit
         return w, np.stack([ndimage.map_coordinates(clean[..., k], [px[:, 1], px[:, 0]], order=1, mode='nearest') for k in range(3)], 1)
+    return see
+
+def painter(d, cut, tone=True, yaw0=None, least=0., nudge=True):
+    """paint(H, HN, col): repaint baked colours from the picture: seen points take the picture itself, the others are moved
+    the way the seen ones moved (a smooth map learnt from the pairs seen by both)."""
+    cam = fit_camera(d, cut, yaw0=yaw0)
+    if cam.score < least: paint = lambda H, HN, col: col; paint.cam, paint.see = cam, None; return paint  # the picture does not sit on the model: leave its own paint
+    see = projector(d, cam, cut, nudge)
     k = np.random.default_rng(2).choice(len(d.cp), 60000, replace=False); S, C = d.cp[k], d.cc[k]; j = d.skin_tree.query(np.hstack([S, d.tree.data[k, 3:] * 3]))[1]; w, pc = see(S, d.skin.face_normals[j]); use = w > .6
     X, Y = C[use], pc[use]; r = np.random.default_rng(3); cen = X[r.choice(len(X), 1)]
     for _ in range(23): cen = np.vstack([cen, X[np.argmax(((X[:, None] - cen[None])**2).sum(-1).min(1))]])  # spread palette
@@ -227,7 +232,24 @@ def painter(d, cut, blend=True, tone=True, yaw0=None, least=0., nudge=True):
         q = np.exp(-((c[:, None] - cen[ok][None])**2).sum(-1) / (2 * .07**2)) * np.sqrt(num[ok]) + 1e-9; return (c + (q @ gain[ok]) / q.sum(1, keepdims=True)).clip(0, 1)
     def paint(H, HN, col):
         out = np.vstack([tune(c) for c in np.array_split(col, max(1, len(col) // 100000))]) if tone else col
-        if blend: w, pcol = see(H, HN); out = out * (1 - w[:, None]) + pcol * w[:, None]
-        return out
-    paint.cam, paint.seen = cam, float(use.mean()); return paint
+        w, pcol = see(H, HN); return out * (1 - w[:, None]) + pcol * w[:, None]
+    paint.cam, paint.see = cam, see; return paint
 
+def picture_from(d, paint, yaw, pitch=.2, n=1024, fill=.86):
+    """the painted model on white from another side -> picture, object mask, camera"""
+    ce = (d.p.max(0) + d.p.min(0)) / 2; ld = 1.3; uv, _ = Camera((yaw, pitch, ld, 1., 0., 0.), ce)(d.skin.vertices); lo, hi = uv.min(0), uv.max(0); sc = fill / (hi - lo).max(); mid = (lo + hi) / 2 - .5
+    cam = Camera((yaw, pitch, ld, sc, -sc * mid[0], -sc * mid[1]), ce); eye, v = rays(cam.x, ce, n); o = np.tile(eye, (n * n, 1)); loc, ri, t = d.skin.ray.intersects_location(o, v, multiple_hits=False)
+    N = smooth_at(d.skin, t, loc); col = d.cc[d.tree.query(np.hstack([loc, N * .02]), k=3, workers=-1)[1]].mean(1); im = np.ones((n * n, 3)); im[ri] = paint(loc, N, col) if paint else col; on = np.zeros(n * n, bool); on[ri] = True
+    return im.reshape(n, n, 3), on.reshape(n, n), cam
+
+def add_view(d, paint, cam, made, on, least=.85):
+    """paint again, with a repainted picture (PIL) of the model from cam under the first picture. made must keep the outline of the
+    render it was made from: returns the agreement of the outlines, and the old paint when that is too low"""
+    a = np.asarray(made.convert('RGB').resize(on.shape[::-1], Image.LANCZOS), float) / 255; far = a[~ndimage.binary_dilation(on, iterations=24)]; ground = np.median(far, 0) if len(far) else np.ones(3)
+    shape = ndimage.binary_fill_holes(ndimage.binary_opening(np.abs(a - ground).max(2) > .08, iterations=2)); iou = (shape & on).sum() / max((shape | on).sum(), 1)
+    if iou < least: return paint, iou
+    if not hasattr(d, 'face_colour'): d.face_colour = d.cc[d.tree.query(np.hstack([d.skin.triangles_center, d.skin.face_normals * .02]), k=5, workers=-1)[1]].mean(1)
+    pic, m = cutout(made.resize(on.shape[::-1], Image.LANCZOS), (on & shape).astype(float)); see = projector(d, cam, (pic, m)); first = paint.see if paint else None
+    def both(H, HN, col):
+        base = paint(H, HN, col) if paint else col; w, c = see(H, HN); keep = first(H, HN)[0] if first else 0.; w = (w * (1 - keep))[:, None]; return base * (1 - w) + c * w
+    both.cam, both.see = getattr(paint, 'cam', cam), first; return both, iou
