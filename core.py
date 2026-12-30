@@ -20,7 +20,7 @@ class Dense:
         x, y = (t[:, 0] % 1) * w - .5, (t[:, 1] % 1) * h - .5
         return np.stack([ndimage.map_coordinates(s.art[..., k], [y, x], order=1, mode='nearest') for k in range(3)], 1)
 
-def closed(d, res=200):
+def closed(d, res=200, points=1_200_000):
     """One watertight skin. Voxels of all faces -> flood fill from outside with the holes stopped up (the smallest
     stopper that makes the thing solid) -> marching cubes -> points pulled back onto the dense surface.
     Also sets d.shell = faces that touch the outside, for the bake."""
@@ -56,7 +56,7 @@ def closed(d, res=200):
         if d.skin.is_watertight: break
     else: d.skin = qem(m, 50000, planarquadric=False, qualitythr=.3)  # slow, but keeps the topology
     d.skin_tree = cKDTree(np.hstack([d.skin.triangles_center, d.skin.face_normals * .06]))
-    sf = np.flatnonzero(d.shell); k = rng.choice(len(sf), 1_200_000, p=d.area[sf] / d.area[sf].sum()); w = rng.dirichlet((1, 1, 1), len(k)); d.cp = (d.p[d.f[sf[k]]] * w[..., None]).sum(1); d.cc = d.colour(sf[k], w)
+    sf = np.flatnonzero(d.shell); k = rng.choice(len(sf), points, p=d.area[sf] / d.area[sf].sum()); w = rng.dirichlet((1, 1, 1), len(k)); d.cp = (d.p[d.f[sf[k]]] * w[..., None]).sum(1); d.cc = d.colour(sf[k], w)
     d.tree = cKDTree(np.hstack([d.cp, d.fn[sf[k]] * .02]))
     return m
 
@@ -129,16 +129,16 @@ def save_glb(low, path, crease=50):
     mat = trimesh.visual.material.PBRMaterial(baseColorTexture=art, metallicFactor=0., roughnessFactor=1.)
     trimesh.Trimesh(u[:, :3], inv.reshape(-1, 3), vertex_normals=u[:, 3:6], process=False, visual=trimesh.visual.TextureVisuals(uv=u[:, 6:] * [1, -1] + [0, 1], material=mat)).export(path)
 
-def cutout(pic, mask=None, n=1024):
+def cutout(pic, mask=None):
     """-> square picture and object mask. mask: 0..1 array of the picture's size (background remover); without it the
     ground must be plain and light"""
-    w, h = pic.size; k = max(w, h); at = ((k - w) // 2, (k - h) // 2); full = Image.new('RGB', (k, k), 'white'); full.paste(pic.convert('RGB'), at)
+    w, h = pic.size; k = max(w, h); n = 2048 if k > 1200 else 1024; z = n // 1024; at = ((k - w) // 2, (k - h) // 2); full = Image.new('RGB', (k, k), 'white'); full.paste(pic.convert('RGB'), at)
     a = np.asarray(full.resize((n, n), Image.LANCZOS), float) / 255
     if mask is not None:
         g = Image.new('L', (k, k)); g.paste(Image.fromarray((np.clip(mask, 0, 1) * 255).astype('u1')).resize((w, h)), at); m = np.asarray(g.resize((n, n), Image.LANCZOS)) > 127
     else:
         e = np.asarray(pic.convert('RGB').resize((256, 256)), float) / 255; bg = np.median(np.concatenate([e[:3].reshape(-1, 3), e[:, :3].reshape(-1, 3), e[:, -3:].reshape(-1, 3)]), 0)
-        m = ((bg - a).max(2) > .30) | (a.max(2) - a.min(2) > .10); m = ndimage.binary_opening(ndimage.binary_closing(m, iterations=3), iterations=2)
+        m = ((bg - a).max(2) > .30) | (a.max(2) - a.min(2) > .10); m = ndimage.binary_opening(ndimage.binary_closing(m, iterations=3*z), iterations=2*z)
     lab, k = ndimage.label(m)
     if k == 0: raise ValueError('no object found in the picture')
     if k > 1: size = ndimage.sum(m, lab, range(1, k + 1)); m = np.isin(lab, 1 + np.flatnonzero(size > .02 * size.max()))
@@ -146,7 +146,7 @@ def cutout(pic, mask=None, n=1024):
     m |= small[gaps]  # only pinholes: the ground seen between branches stays ground
     rim = np.concatenate([a[:8].reshape(-1, 3), a[-8:].reshape(-1, 3), a[:, :8].reshape(-1, 3), a[:, -8:].reshape(-1, 3)]) if mask is None else a[~m]
     if len(rim) and np.median(np.abs(rim - np.median(rim, 0))) < .03:  # plain ground: slivers of it seen through the object are not paint (a big patch is a pale object)
-        ground = ndimage.binary_dilation((np.abs(a - np.median(rim, 0)).max(2) < .07) & m, iterations=2); lab, k = ndimage.label(ground); size = np.bincount(lab.ravel()); thin = size < 3e-3 * n * n; thin[0] = False; m &= ~ndimage.binary_dilation(thin[lab], iterations=2)
+        ground = ndimage.binary_dilation((np.abs(a - np.median(rim, 0)).max(2) < .07) & m, iterations=2*z); lab, k = ndimage.label(ground); size = np.bincount(lab.ravel()); thin = size < 3e-3 * n * n; thin[0] = False; m &= ~ndimage.binary_dilation(thin[lab], iterations=2*z)
     return a, m
 
 class Camera:
@@ -156,38 +156,66 @@ class Camera:
         yaw, pit, ld, sc, tx, ty = s.x; z = np.array([np.sin(yaw)*np.cos(pit), np.sin(pit), np.cos(yaw)*np.cos(pit)]); X = np.cross([0, 1, 0], z); X /= np.linalg.norm(X); Y = np.cross(z, X)
         D = np.exp(ld); q = P - s.ce; w = D / (D - q @ z); s.eye = s.ce + D * z; return np.stack([.5 + tx + sc * (q @ X) * w, .5 + ty - sc * (q @ Y) * w], -1), q @ z
 
-def fit_camera(d, cut, n=128, yaw0=0.):
-    """silhouette overlap plus colour agreement, over yaw, pitch, distance, scale, shift"""
-    from scipy.optimize import minimize
-    a, m = cut; k = 1024 // n; ms = m.reshape(n, k, n, k).mean((1, 3)); As = a.reshape(n, k, n, k, 3).mean((1, 3)); ce = (d.p.max(0) + d.p.min(0)) / 2
-    S, C = d.cp[::20], d.cc[::20]; edge = ndimage.distance_transform_edt(ms < .5) / n; grey = (As - As[ms > .5].mean(0)) ; cg = C - C.mean(0)
-    def cost(x):
-        uv, dep = Camera(x, ce)(S); ij = np.floor(uv * n).astype(int); ok = ((ij >= 0) & (ij < n)).all(1); u, v = ij[ok].T; idx = v * n + u
-        o = np.argsort(dep[ok]); buf = np.full(n * n, -1); buf[idx[o]] = np.flatnonzero(ok)[o]; b = buf.reshape(n, n); r = ndimage.binary_closing(b >= 0, iterations=1)
-        both = r & (ms > .5); iou = both.sum() / max((r | (ms > .5)).sum(), 1); vis = (b >= 0) & (ms > .5)
-        x1, x2 = cg[b[vis]].ravel(), grey[vis].ravel(); cor = (x1 @ x2) / np.sqrt((x1 @ x1) * (x2 @ x2) + 1e-9); return -iou - .6 * cor + 2 * (~ok).mean() + .3 * (x[0] - yaw0)**2
-    ys, xs = np.nonzero(ms > .5); h = (ys.max() - ys.min()) / n; sc = h / np.ptp(d.p[:, 1]); tx, ty = (xs.max() + xs.min()) / 2 / n - .5, (ys.max() + ys.min()) / 2 / n - .5; best = None
-    for pit in (.03, .25):
-        for ld in (1.3,):
-            x0 = np.array([yaw0, pit, ld, sc, tx, ty]); sim = np.vstack([x0] + [x0 + np.eye(6)[i] * q for i, q in enumerate((.12, .1, .35, .06*sc, .03, .03))])
-            r = minimize(cost, x0, method='Nelder-Mead', options=dict(initial_simplex=sim, maxiter=220, xatol=1e-4, fatol=1e-5))
-            if best is None or r.fun < best.fun: best = r
-    cam = Camera(best.x, ce); cam.score = -best.fun; return cam
+def rays(x, ce, n, S=None):
+    """pinhole rays of an n x n picture for camera x"""
+    yaw, pit, ld, sc, tx, ty = x; z = np.array([np.sin(yaw)*np.cos(pit), np.sin(pit), np.cos(yaw)*np.cos(pit)]); X = np.cross([0, 1, 0], z); X /= np.linalg.norm(X); Y = np.cross(z, X); D = np.exp(ld)
+    g = (np.arange(n) + .5) / n; gx, gy = np.meshgrid(g, g); v = ((gx.ravel() - .5 - tx) / sc)[:, None] * X - ((gy.ravel() - .5 - ty) / sc)[:, None] * Y - D * z
+    return ce + D * z, v / np.linalg.norm(v, axis=1, keepdims=True)
 
-def painter(d, cut, blend=True, tone=True, yaw0=0., least=0.):
+def shot(d, x, ce, n):
+    """model with its own colours seen by camera x: colour picture and hit mask"""
+    eye, v = rays(x, ce, n); t = d.skin.ray.intersects_first(np.tile(eye, (n * n, 1)), v); hit = t >= 0; im = np.zeros((n * n, 3)); im[hit] = d.face_colour[t[hit]]; return im.reshape(n, n, 3), hit.reshape(n, n)
+
+def fit_camera(d, cut, yaw0=None):
+    """camera of the picture: a coarse search all the way round, then silhouette, colour and colour-border agreement on ray-traced views"""
+    from scipy.optimize import minimize
+    a, m = cut; N = len(a); ce = (d.p.max(0) + d.p.min(0)) / 2
+    d.face_colour = d.cc[d.tree.query(np.hstack([d.skin.triangles_center, d.skin.face_normals * .02]), k=5, workers=-1)[1]].mean(1)
+    small = lambda n: ((m.reshape(n, N//n, n, N//n).mean((1, 3)) > .5), (a * m[..., None]).reshape(n, N//n, n, N//n, 3).sum((1, 3)) / m.reshape(n, N//n, n, N//n).sum((1, 3)).clip(1)[..., None])
+    def edges(im, on): q = ndimage.gaussian_filter(np.where(on[..., None], im, im[on].mean(0)), (1, 1, 0)); return np.sqrt(sum(np.gradient(q, axis=k)**2 for k in (0, 1)).sum(-1))
+    def corr(u, v): u, v = u - u.mean(0), v - v.mean(0); return (u * v).sum() / np.sqrt((u * u).sum() * (v * v).sum() + 1e-9)
+    def judge(x, n, M, A, E=None):
+        im, hit = shot(d, x, ce, n); both = hit & M
+        if both.sum() < 20: return 0.
+        c = both.sum() / (hit | M).sum() + .6 * corr(im[both], A[both]); return c if E is None else c + .4 * corr(edges(im, hit)[both], E[both])
+    def framed(yaw, pit, ld, M):  # scale and shift that put the model's box on the object's box
+        n = len(M); ys, xs = np.nonzero(M); w0, h0 = (xs.max() - xs.min() + 1) / n, (ys.max() - ys.min() + 1) / n; uv, _ = Camera((yaw, pit, ld, 1., 0., 0.), ce)(d.cp[::max(1, len(d.cp) // 4000)]); lo, hi = uv.min(0), uv.max(0)
+        sc = np.sqrt(w0 * h0 / np.prod(hi - lo)); mid = (lo + hi) / 2 - .5; return np.array([yaw, pit, ld, sc, (xs.max() + xs.min() + 1) / 2 / n - .5 - sc * mid[0], (ys.max() + ys.min() + 1) / 2 / n - .5 - sc * mid[1]])
+    M, A = small(64); yaws = np.radians(np.arange(0, 360, 12)) if yaw0 is None else [yaw0]
+    tries = [framed(y, p, l, M) for y in yaws for p in (.0, .25, .5) for l in (1., 1.7)]; score = np.array([judge(x, 64, M, A) for x in tries]); pick = []
+    for i in np.argsort(-score):
+        if all(abs(np.angle(np.exp(1j * (tries[i][0] - tries[k][0])))) > .3 for k in pick): pick.append(i)
+        if len(pick) == 4: break
+    def refine(x0, n, step, it, E=True):
+        M, A = small(n); e = edges(A, M) if E else None; sim = np.vstack([x0] + [x0 + np.eye(6)[i] * q * step for i, q in enumerate((.12, .1, .3, .06 * x0[3], .03, .03))])
+        r = minimize(lambda x: -judge(x, n, M, A, e), x0, method='Nelder-Mead', options=dict(initial_simplex=sim, maxiter=it, xatol=1e-5, fatol=1e-5)); return r.x, -r.fun
+    best = max((refine(tries[i], 128, 1., 110) for i in pick), key=lambda r: r[1]); x, _ = refine(best[0], 256, .25, 160)
+    M, A = small(256); cam = Camera(x, ce); cam.score = judge(x, 256, M, A); return cam
+
+def settle(d, cam, cut, n=512, most=.03, wide=14):
+    """small smooth shifts (in picture units) that lay the picture's colour borders on the model's; zero when they do not help"""
+    from skimage.registration import optical_flow_tvl1
+    a, m = cut; N = len(a); M = m.reshape(n, N//n, n, N//n).mean((1, 3)) > .5; A = a.reshape(n, N//n, n, N//n, 3).mean((1, 3)); im, hit = shot(d, cam.x, cam.ce, n); both = hit & M
+    grey = lambda q: q @ [.35, .45, .2]; u, v = grey(im), grey(A); rank = lambda q: np.interp(q, np.quantile(q[both], np.linspace(0, 1, 33)) + np.arange(33) * 1e-9, np.linspace(0, 1, 33)); u, v = rank(u), rank(v); u[~hit] = v[~M] = 1.3  # same tone scale, plain ground
+    f = np.array(optical_flow_tvl1(u, v, attachment=8, tightness=.3)); f = np.stack([ndimage.gaussian_filter(np.where(both, q, 0), wide) / ndimage.gaussian_filter(both.astype(float), wide).clip(.05) for q in f]); k = np.linalg.norm(f, axis=0) / (most * n); f /= k.clip(1)
+    gy, gx = np.mgrid[:n, :n]; w = ndimage.map_coordinates(v, [gy + f[0], gx + f[1]], order=1, mode='nearest'); before, after = np.abs(u - v)[both].mean(), np.abs(u - w)[both].mean(); cam.settle = f'{np.linalg.norm(f, axis=0)[both].mean() / n * 100:.1f}% (mismatch {before:.3f} to {after:.3f})'
+    return f / n if after < .97 * before else f * 0
+
+def painter(d, cut, blend=True, tone=True, yaw0=None, least=0., nudge=True):
     """paint(H, HN, col): repaint baked colours from the picture. tone = colours the camera cannot see are moved the way
     the seen ones moved (a smooth map learnt from the pairs seen by both); blend = seen texels take the picture itself."""
-    cam = fit_camera(d, cut, yaw0=yaw0); a, m = cut; n = 1024; inner = ndimage.distance_transform_edt(m); ray = d.skin.ray
+    cam = fit_camera(d, cut, yaw0=yaw0); a, m = cut; n = len(a); z = n / 1024; inner = ndimage.distance_transform_edt(m) / z; ray = d.skin.ray
     if cam.score < least: paint = lambda H, HN, col: col; paint.cam, paint.seen = cam, 0.; return paint  # the picture does not sit on the model: leave its own paint
+    shift = settle(d, cam, cut) if nudge else None
     m2 = ndimage.distance_transform_edt(inner < 4, return_distances=False, return_indices=True); clean = a[tuple(m2)]  # no background fringe
-    g = (np.arange(256) + .5) / 256; yaw, pit, ld, sc, tx, ty = cam.x; cam(d.ce[None] if hasattr(d, 'ce') else d.p[:1])  # distance picture of the closed skin, near things grown
-    z = (cam.eye - cam.ce) / np.exp(ld); X = np.cross([0, 1, 0], z); X /= np.linalg.norm(X); Y = np.cross(z, X); gx, gy = np.meshgrid(g, g)
-    dirs = (((gx.ravel() - .5 - tx) / sc)[:, None] * X - ((gy.ravel() - .5 - ty) / sc)[:, None] * Y) - np.exp(ld) * z; dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+    g = (np.arange(256) + .5) / 256; cam(d.p[:1]); _, dirs = rays(cam.x, cam.ce, 256)  # distance picture of the closed skin, near things grown
     loc, ri, _ = ray.intersects_location(np.tile(cam.eye, (len(dirs), 1)), dirs, multiple_hits=False); far = np.full(256 * 256, 99.); far[ri] = np.linalg.norm(loc - cam.eye, axis=1); grown = ndimage.minimum_filter(far.reshape(256, 256), 9)
     def see(H, HN):
-        uv, _ = cam(H); eye = cam.eye; v = eye - H; L = np.linalg.norm(v, axis=1); v /= L[:, None]; face = (HN * v).sum(1); px = uv * n - .5
+        uv, _ = cam(H); eye = cam.eye; v = eye - H; L = np.linalg.norm(v, axis=1); v /= L[:, None]; face = (HN * v).sum(1)
+        if shift is not None: q = uv[:, ::-1].T * shift.shape[1] - .5; sv = np.stack([ndimage.map_coordinates(shift[k], q, order=1, mode='nearest') for k in (1, 0)], 1)
+        px = (uv + (sv if shift is not None else 0)) * n - .5
         hit = ray.intersects_any(H + HN * .004 + v * .006, v); dep = ndimage.map_coordinates(inner, [px[:, 1], px[:, 0]], order=1, mode='constant')
-        gi = np.floor(uv * 256).astype(int).clip(0, 255); step = L - grown[gi[:, 1], gi[:, 0]] - .06 * np.sqrt(1 - face.clip(0, 1)**2) / face.clip(.2, 1); hit |= step > .035 * np.ptp(d.p, axis=0).max()
+        gi = np.floor(np.nan_to_num(uv) * 256).astype(int).clip(0, 255); step = L - grown[gi[:, 1], gi[:, 0]] - .06 * np.sqrt(1 - face.clip(0, 1)**2) / face.clip(.2, 1); hit |= step > .035 * np.ptp(d.p, axis=0).max()
         w = np.clip((face - .25) / .3, 0, 1) * np.clip((dep - 2) / 5, 0, 1) * ~hit
         return w, np.stack([ndimage.map_coordinates(clean[..., k], [px[:, 1], px[:, 0]], order=1, mode='nearest') for k in range(3)], 1)
     k = np.random.default_rng(2).choice(len(d.cp), 60000, replace=False); S, C = d.cp[k], d.cc[k]; j = d.skin_tree.query(np.hstack([S, d.tree.data[k, 3:] * 3]))[1]; w, pc = see(S, d.skin.face_normals[j]); use = w > .6

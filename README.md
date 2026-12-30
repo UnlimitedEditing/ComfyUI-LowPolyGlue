@@ -8,15 +8,15 @@ so it is not meant for characters that bend.
 
 | Node | Inputs | Outputs |
 |---|---|---|
-| `LowPolyFromDense` | path of a GLB with a base colour texture; the picture it was made from; optional object mask; `faces`; `sheet` (256, 512, 1024); `paint_from_picture` | GLB path, preview sheet (picture, front, back, wireframe), report text |
+| `LowPolyFromDense` | path of a GLB with a base colour texture; the picture it was made from; optional object mask; `faces`; `sheet` (256, 512, 1024, 2048); `paint_from_picture` | GLB path, preview sheet (picture, front, back, wireframe), report text |
 
 How it works:
 
 1. **Seal.** Image-to-3D models are often hollow, double walled and full of small holes, and tear when reduced. The shape is filled
    from outside and turned into one closed skin on the original surface.
 2. **Reduce** that skin to the target, keeping it closed.
-3. **Paint.** The colours of the dense model are baked onto the new sheet. The camera of the source picture is estimated, the picture is
-   projected onto the parts it shows, and the other colours are shifted to match it. If the picture does not fit the model, only the model's own colours are used.
+3. **Paint.** The colours of the dense model are baked onto the new sheet. The camera of the source picture is searched all the way
+   round the model, small shifts lay the picture on the model's own colour borders, and the picture is projected onto the parts it shows, and the other colours are shifted to match it. If the picture does not fit the model, only the model's own colours are used.
 
 The model must face +Z with Y up, as TRELLIS.2 makes it. About 30 to 60 seconds on a desktop processor.
 

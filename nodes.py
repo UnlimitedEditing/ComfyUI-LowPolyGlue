@@ -10,7 +10,7 @@ except ImportError:  # outside ComfyUI (tests)
     folder_paths = None
 
 
-def make(model_path, picture, out_path, faces=900, sheet=512, mask=None, paint_from_picture=True):
+def make(model_path, picture, out_path, faces=900, sheet=1024, mask=None, paint_from_picture=True):
     """dense GLB + its source picture (PIL) -> low-poly GLB at out_path. Returns (preview HxWx3 0..1, report text)"""
     from . import core, preview
     T, t = [], time.time()
@@ -18,14 +18,14 @@ def make(model_path, picture, out_path, faces=900, sheet=512, mask=None, paint_f
     def tick(name):
         nonlocal t
         T.append(f"{name} {time.time() - t:.1f}s"); t = time.time(); print(f"[LowPoly] {T[-1]}", flush=True)
-    sheet = min((256, 512, 1024), key=lambda s: abs(s - sheet))
-    d = core.Dense(model_path); core.closed(d); tick(f"sealed {len(d.f)} faces")
+    sheet = min((256, 512, 1024, 2048), key=lambda s: abs(s - sheet))
+    d = core.Dense(model_path); core.closed(d, points=3_000_000 if sheet > 512 else 1_200_000); tick(f"sealed {len(d.f)} faces")
     paint, note = None, "own colours only"
     if paint_from_picture:
         paint = core.painter(d, core.cutout(picture, mask), least=.95)
-        note = f"picture match {paint.cam.score:.2f}" + ("" if paint.cam.score >= .95 else " (too low: picture not used, own colours only)"); tick("camera")
+        note = f"picture match {paint.cam.score:.2f} from {np.degrees(paint.cam.x[0]) % 360:.0f} deg, nudge {getattr(paint.cam, 'settle', None)}" + ("" if paint.cam.score >= .95 else " (too low: picture not used, own colours only)"); tick("camera")
     m = core.qem(d.skin, faces, planarquadric=False, qualitythr=.3); tick("reduced")
-    low = core.bake(d, m, sheet=sheet, paint=paint); core.save_glb(low, out_path); tick("painted")
+    low = core.bake(d, m, sheet=sheet, ss=1 if sheet > 1024 else 2, paint=paint); core.save_glb(low, out_path); tick("painted")
     _, normals, _, _ = core.look(low); image = preview.sheet(low, normals.reshape(-1, 3, 3), picture); tick("preview")
     report = f"{len(m.faces)} faces, {sheet} px, {'closed' if m.is_watertight else 'NOT closed'}, {note}; " + ", ".join(T)
     print("[LowPoly]", report, flush=True)
@@ -42,7 +42,7 @@ class LowPolyFromDense:
                 "model_path": ("STRING", {"forceInput": True}),
                 "picture": ("IMAGE",),
                 "faces": ("INT", {"default": 900, "min": 100, "max": 10000, "tooltip": "triangles of the result"}),
-                "sheet": ("INT", {"default": 512, "min": 256, "max": 1024, "step": 256, "tooltip": "texture size: 256, 512 or 1024"}),
+                "sheet": ("INT", {"default": 1024, "min": 256, "max": 2048, "step": 256, "tooltip": "texture size: 256, 512, 1024 or 2048"}),
                 "paint_from_picture": ("INT", {"default": 1, "min": 0, "max": 1, "tooltip": "1 = project the picture onto the parts it shows; 0 = only the model's own colours"}),
                 "filename_prefix": ("STRING", {"default": "lowpoly/model"}),
             },
