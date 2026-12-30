@@ -38,8 +38,8 @@ def finish(w, out_path, faces=900, sheet=1024, back_picture=None):
     from . import core, preview
     w.t = time.time(); d, paint = w.d, w.paint; sheet = min((256, 512, 1024, 2048), key=lambda s: abs(s - sheet)); note = w.note
     if back_picture is not None and w.back is not None:
-        _, on, cam = w.back; paint, same = core.add_view(d, paint, cam, back_picture, on)
-        note += f"; back outline match {same:.2f}, nudge {getattr(cam, 'settle', None)}" + ("" if same >= .85 else " (too low: back picture not used)"); w.tick("back camera")
+        render, on, cam = w.back; paint, same = core.add_view(d, paint, cam, back_picture, on, render)
+        note += f"; back outline match {same:.2f}, resized {getattr(cam, 'fitted', None)}, nudge {getattr(cam, 'settle', None)}" + ("" if same >= .85 else " (too low: back picture not used)"); w.tick("back camera")
     m = core.qem(d.skin, faces, planarquadric=False, qualitythr=.3); w.tick("reduced")
     low = core.bake(d, m, sheet=sheet, ss=1 if sheet > 1024 else 2, paint=paint); core.save_glb(low, out_path); w.tick("painted")
     _, normals, _, _ = core.look(low); image = preview.sheet(low, normals.reshape(-1, 3, 3), w.picture); w.tick("preview")
@@ -111,7 +111,8 @@ class LowPolyPrepare:
     def run(self, model_path, picture, paint_from_picture, mask=None):
         from . import core
         pic, cut = to_pil(picture), to_mask(mask); w = prepare(model_path, pic, 1024, cut, bool(int(paint_from_picture)), back=True)
-        a, m = core.cutout(pic, cut); a = np.where(m[..., None], a, 1.); a = a.reshape(1024, len(a) // 1024, 1024, len(a) // 1024, 3).mean((1, 3))
+        a, m = core.cutout(pic, cut); a = np.where(m[..., None], a, 1.); ys, xs = np.nonzero(m); k = max(np.ptp(ys), np.ptp(xs)) + 1; side = int(k / .86); y0, x0 = (ys.min() + ys.max() - side) // 2, (xs.min() + xs.max() - side) // 2
+        full = Image.new("RGB", (side, side), "white"); full.paste(Image.fromarray((a * 255).round().astype("uint8")), (int(-x0), int(-y0))); a = np.asarray(full.resize((1024, 1024), Image.LANCZOS), float) / 255  # as large as in the back render
         return w, to_image(w.back[0]), to_image(a)
 
 

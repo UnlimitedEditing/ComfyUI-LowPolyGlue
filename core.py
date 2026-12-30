@@ -242,14 +242,21 @@ def picture_from(d, paint, yaw, pitch=.2, n=1024, fill=.86):
     N = smooth_at(d.skin, t, loc); col = d.cc[d.tree.query(np.hstack([loc, N * .02]), k=3, workers=-1)[1]].mean(1); im = np.ones((n * n, 3)); im[ri] = paint(loc, N, col) if paint else col; on = np.zeros(n * n, bool); on[ri] = True
     return im.reshape(n, n, 3), on.reshape(n, n), cam
 
-def add_view(d, paint, cam, made, on, least=.85):
+def add_view(d, paint, cam, made, on, render=None, least=.85):
     """paint again, with a repainted picture (PIL) of the model from cam under the first picture. made must keep the outline of the
     render it was made from: returns the agreement of the outlines, and the old paint when that is too low"""
     a = np.asarray(made.convert('RGB').resize(on.shape[::-1], Image.LANCZOS), float) / 255; far = a[~ndimage.binary_dilation(on, iterations=24)]; ground = np.median(far, 0) if len(far) else np.ones(3)
-    shape = ndimage.binary_fill_holes(ndimage.binary_opening(np.abs(a - ground).max(2) > .08, iterations=2)); iou = (shape & on).sum() / max((shape | on).sum(), 1)
+    outline = lambda a: ndimage.binary_fill_holes(ndimage.binary_opening(np.abs(a - ground).max(2) > .08, iterations=2)); overlap = lambda s: (s & on).sum() / max((s | on).sum(), 1); shape = outline(a); iou = overlap(shape)
+    if shape.any():  # image models like to resize or move the object a little: lay its box on the box of the render
+        box = lambda s: np.array([[np.flatnonzero(s.any(1 - k))[[0, -1]] for k in (0, 1)]], float)[0]; b0, b1 = box(shape), box(on); k = np.ptp(b0, axis=1) / np.ptp(b1, axis=1).clip(1)
+        if (np.abs(np.log(k)) < .4).all():
+            g = np.indices(on.shape); q = [(g[i] - b1[i, 0]) * k[i] + b0[i, 0] for i in (0, 1)]; a2 = np.stack([ndimage.map_coordinates(a[..., c], q, order=1, mode='constant', cval=ground[c]) for c in range(3)], -1); shape2 = outline(a2)
+            if overlap(shape2) > iou: a, shape, iou, cam.fitted = a2, shape2, overlap(shape2), [round(float(v), 2) for v in k]
     if iou < least: return paint, iou
     if not hasattr(d, 'face_colour'): d.face_colour = d.cc[d.tree.query(np.hstack([d.skin.triangles_center, d.skin.face_normals * .02]), k=5, workers=-1)[1]].mean(1)
-    pic, m = cutout(made.resize(on.shape[::-1], Image.LANCZOS), (on & shape).astype(float)); see = projector(d, cam, (pic, m)); first = paint.see if paint else None
+    if render is not None:  # keep the brush work, move the broad colour halfway to the model's
+        both_on = (on & shape).astype(float); soft = ndimage.gaussian_filter(both_on, 40).clip(.02); a = a + .5 * np.stack([ndimage.gaussian_filter((render[..., c] - a[..., c]) * both_on, 40) / soft for c in range(3)], -1)
+    pic, m = cutout(Image.fromarray((a.clip(0, 1) * 255).round().astype('u1')), (on & shape).astype(float)); see = projector(d, cam, (pic, m)); first = paint.see if paint else None
     def both(H, HN, col):
         base = paint(H, HN, col) if paint else col; w, c = see(H, HN); keep = first(H, HN)[0] if first else 0.; w = (w * (1 - keep))[:, None]; return base * (1 - w) + c * w
     both.cam, both.see = getattr(paint, 'cam', cam), first; return both, iou
