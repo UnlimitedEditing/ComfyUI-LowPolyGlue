@@ -12,7 +12,8 @@ def view(low, normals, yaw, pitch, size=512, wire=False, ss=2, back=(.86, .86, .
     tri = m.ray.intersects_first(o, np.tile(-z, (len(o), 1))); hit = np.flatnonzero(tri >= 0); t = tri[hit]; a, b, c = (p[f[t, k]] for k in range(3)); n = np.cross(b - a, c - a)
     at = o[hit] - z * (((o[hit] - a) * n).sum(1) / (n @ z + 1e-12))[:, None]; w = trimesh.triangles.points_to_barycentric(np.stack([a, b, c], 1), at).clip(0, 1); w /= w.sum(1, keepdims=True)
     N = (normals[t] * w[..., None]).sum(1); N /= np.linalg.norm(N, axis=1, keepdims=True).clip(1e-9)
-    L = lambda v: (N @ (np.array(v) / np.linalg.norm(v))).clip(0); light = .62 + .42 * L((.4, .8, .5)) + .18 * L((-.7, .2, .5))
+    k = y - np.radians(30); turn = np.array([[np.cos(k), 0, np.sin(k)], [0, 1, 0], [-np.sin(k), 0, np.cos(k)]]); L = lambda v: (N @ turn @ (np.array(v) / np.linalg.norm(v))).clip(0);  # the lamps follow the camera: every side is shown equally bright
+    light = .62 + .42 * L((.4, .8, .5)) + .18 * L((-.7, .2, .5))
     if wire:
         q = np.stack([a, b, c], 1); px = 2 * r / S; e = [np.linalg.norm(np.cross(at - q[:, i], q[:, (i + 1) % 3] - q[:, i]), axis=1) / np.linalg.norm(q[:, (i + 1) % 3] - q[:, i], axis=1).clip(1e-9) for i in range(3)]
         k = (np.min(e, 0) / px / ss * 1.4).clip(0, 1)[:, None]; col = (1 - k) * [.08, .1, .16] + k * [.8, .82, .85]
